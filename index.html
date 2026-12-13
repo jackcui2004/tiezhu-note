@@ -21,6 +21,12 @@
   .input-clear.show { display: block; }
   .or { text-align: center; color: #999; font-size: 13px; margin: 14px 0 12px; }
   .btn-paste { background: #2563eb; margin-top: 0; }
+  .preview { display: none; margin-top: 14px; border: 1.5px solid #e5e0d5; background: #fbf9f4; border-radius: 10px; padding: 14px; }
+  .preview.show { display: block; }
+  .pv-title { font-size: 17px; font-weight: 700; line-height: 1.4; }
+  .pv-meta { font-size: 13px; color: #888; margin-top: 4px; }
+  .pv-excerpt { font-size: 14px; line-height: 1.7; color: #444; margin-top: 10px; white-space: pre-wrap; word-break: break-word; }
+  .pv-note { font-size: 12px; color: #aaa; margin-top: 8px; }
   #status { margin-top: 12px; font-size: 14px; line-height: 1.6; color: #555; white-space: pre-wrap; word-break: break-all; }
   #status.ok { color: #1a7f37; }
   #status.err { color: #c0392b; }
@@ -48,14 +54,20 @@
   <div class="card">
     <label for="link">分享链接</label>
     <div class="input-wrap">
-      <input id="link" type="url" placeholder="粘贴分享链接，带推荐语也没关系，会自动识别…" autocomplete="off">
+      <input id="link" type="url" placeholder="粘贴分享链接，自动预览书名作者…" autocomplete="off">
       <button id="clear" class="input-clear" type="button" aria-label="清除">×</button>
     </div>
+    <div id="preview" class="preview">
+      <div class="pv-title" id="pvTitle"></div>
+      <div class="pv-meta" id="pvMeta"></div>
+      <div class="pv-excerpt" id="pvExcerpt"></div>
+      <div class="pv-note">预览无误就点下面「下载全文」，全文已备好，不用再等。</div>
+    </div>
     <button id="dl">下载全文</button>
-    <div class="or">或直接点击粘贴自动下载</div>
-    <button id="paste" class="btn-paste" type="button">📋 粘贴下载</button>
+    <div class="or">或直接点击粘贴，先预览再下载</div>
+    <button id="paste" class="btn-paste" type="button">📋 粘贴预览</button>
     <div id="status"></div>
-    <p class="hint">也可以手动粘贴链接或带链接的一段话，会自动识别。几秒出全文，自动存为「小说名_作者名.txt」。纯下载，不用登录、不用密码。</p>
+    <p class="hint">粘贴链接后自动预览书名、作者、字数和开头，确认了再点下载。全文存为「小说名_作者名.txt」，不用登录、不用密码。</p>
   </div>
 
   <div class="card">
@@ -161,6 +173,7 @@ $('link').addEventListener('input', () => {
   const u = extractLink(v);
   if (u && u !== v.trim()) $('link').value = u;
   toggleClear();
+  schedulePreview();
 });
 toggleClear();
 
@@ -186,16 +199,80 @@ $('paste').addEventListener('click', async () => {
   }
   $('link').value = link;
   toggleClear();
-  $('dl').click();
+  loadPreview(link);
 });
 
 // 清除键：清空输入框和提示
 $('clear').addEventListener('click', () => {
   $('link').value = '';
+  pvCache = null;
+  pvSeq++;
+  hidePreview();
   setStatus('', '');
   toggleClear();
   $('link').focus();
 });
+
+// 预览：粘贴链接后先拿全文（缓存起来），展示书名/作者/字数/开头，下载时直接存缓存
+let pvCache = null; // {link, blob, name, title, author, words}
+let pvTimer = null;
+let pvSeq = 0;
+
+async function fetchBook(link) {
+  const res = await fetch(WORKER_URL + '?url=' + encodeURIComponent(link));
+  if (!res.ok) {
+    let msg = '下载失败（' + res.status + '）';
+    try { const j = await res.json(); if (j.error) msg = j.error; } catch (e) {}
+    throw new Error(msg);
+  }
+  const blob = await res.blob();
+  let title = decodeURIComponent(res.headers.get('X-Title') || '');
+  let author = decodeURIComponent(res.headers.get('X-Author') || '');
+  let words = res.headers.get('X-Words') || '';
+  const name = filenameFromHeaders(res, (title || '小说') + (author ? '_' + author : '') + '.txt');
+  if (!title || !author) {
+    const base = name.replace(/\.txt$/i, '');
+    const i = base.lastIndexOf('_');
+    if (i > 0) { if (!title) title = base.slice(0, i); if (!author) author = base.slice(i + 1); }
+  }
+  const text = await blob.text();
+  if (!words) words = String(text.length);
+  return { link, blob, name, title, author, words, text };
+}
+
+function showPreview(book) {
+  $('pvTitle').textContent = '《' + (book.title || '未知书名') + '》';
+  const mins = Math.max(1, Math.round(Number(book.words || 0) / 400));
+  $('pvMeta').textContent = (book.author ? book.author + ' · ' : '') + book.words + ' 字 · 约读 ' + mins + ' 分钟';
+  $('pvExcerpt').textContent = book.text.slice(0, 300).trim() + '……';
+  $('preview').classList.add('show');
+}
+function hidePreview() { $('preview').classList.remove('show'); }
+
+async function loadPreview(link) {
+  const seq = ++pvSeq;
+  setStatus('正在预览…');
+  try {
+    const book = await fetchBook(link);
+    if (seq !== pvSeq) return; // 链接又变了，旧结果作废
+    pvCache = book;
+    showPreview(book);
+    setStatus('');
+  } catch (e) {
+    if (seq !== pvSeq) return;
+    pvCache = null;
+    hidePreview();
+    setStatus('❌ ' + (e.message || '预览失败，请检查链接后重试。'), 'err');
+  }
+}
+
+function schedulePreview() {
+  clearTimeout(pvTimer);
+  const link = extractLink($('link').value.trim());
+  if (!link) { pvCache = null; hidePreview(); return; }
+  if (pvCache && pvCache.link === link) return;
+  pvTimer = setTimeout(() => loadPreview(link), 500);
+}
 
 $('dl').addEventListener('click', async () => {
   const link = extractLink($('link').value.trim());
@@ -204,35 +281,23 @@ $('dl').addEventListener('click', async () => {
   const btn = $('dl');
   btn.disabled = true;
   btn.textContent = '下载中…';
-  setStatus('正在拿全文，请稍等…');
   try {
-    const res = await fetch(WORKER_URL + '?url=' + encodeURIComponent(link));
-    if (!res.ok) {
-      let msg = '下载失败（' + res.status + '）';
-      try { const j = await res.json(); if (j.error) msg = j.error; } catch (e) {}
-      throw new Error(msg);
+    let book = (pvCache && pvCache.link === link) ? pvCache : null;
+    if (!book) {
+      setStatus('正在拿全文，请稍等…');
+      book = await fetchBook(link);
+      pvCache = book;
+      showPreview(book);
     }
-    const blob = await res.blob();
-    let title = decodeURIComponent(res.headers.get('X-Title') || '');
-    let author = decodeURIComponent(res.headers.get('X-Author') || '');
-    let words = res.headers.get('X-Words') || '';
-    const name = filenameFromHeaders(res, (title || '小说') + (author ? '_' + author : '') + '.txt');
-    // 响应头读不到时（比如 Worker 还没更新），从文件名反推书名/作者
-    if (!title || !author) {
-      const base = name.replace(/\.txt$/i, '');
-      const i = base.lastIndexOf('_');
-      if (i > 0) { if (!title) title = base.slice(0, i); if (!author) author = base.slice(i + 1); }
-    }
-    if (!words) { try { words = String((await blob.text()).length); } catch (e) {} }
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = name;
+    a.href = URL.createObjectURL(book.blob);
+    a.download = book.name;
     document.body.appendChild(a);
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-    setStatus(`✅ 已下载：《${title}》 作者：${author}  共 ${words} 字\n文件：${name}`, 'ok');
-    if (title) addHist({ t: title, a: author, w: words, ts: Date.now() });
+    setStatus(`✅ 已下载：《${book.title}》 作者：${book.author}  共 ${book.words} 字\n文件：${book.name}`, 'ok');
+    if (book.title) addHist({ t: book.title, a: book.author, w: book.words, ts: Date.now() });
   } catch (e) {
     setStatus('❌ ' + (e.message || '下载失败，请检查链接后重试。'), 'err');
   } finally {
